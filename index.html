@@ -166,7 +166,7 @@ KG.util = {
 };
 /* World-space layout shared by simulation and rendering. */
 KG.LAYOUT = {
-  width: 1280, castleFront: 292, spawnX: 1335, leash: 900, laneTop: 505, laneBottom: 590,
+  width: 1280, castleFront: 292, spawnX: 1335, leash: 900, chaseLimit: 1220, laneTop: 505, laneBottom: 590,
   focusTop: 150, focusBottom: 625
 };
 
@@ -610,8 +610,10 @@ KG.Troop = class extends KG.Unit {
   think(dt) {
     const s = this.stats;
     // Soldiers hold the field: they never march further than the leash line.
-    const leash = KG.LAYOUT.leash;
-    const foe = this.nearestFoe((o) => o.x < leash + s.range + o.radius && (!s.minRange || o.x - this.x > -20));
+    const leash = KG.LAYOUT.leash, reach = KG.LAYOUT.chaseLimit;
+    // Enemy shooters that can hit us are always worth chasing, even beyond the leash.
+    const shooting = (o) => o.stats.kind !== 'melee' && o.x - this.x < o.stats.range + 60 && o.x < reach;
+    const foe = this.nearestFoe((o) => (o.x < leash + s.range + o.radius || shooting(o)) && (!s.minRange || o.x - this.x > -20));
     if (foe) {
       const inRange = this.gap(foe) <= s.range && (s.kind !== 'melee' || Math.abs(foe.y - this.y) < 40);
       if (inRange) {
@@ -619,7 +621,8 @@ KG.Troop = class extends KG.Unit {
       } else {
         const dir = Math.sign(foe.x - this.x) || 1;
         const stop = foe.x - dir * (this.radius + foe.radius + Math.max(4, s.range * 0.9));
-        if (this.x < leash || dir < 0) this.walk(dt, Math.min(stop, leash), s.kind === 'melee' ? foe.y : undefined, s.speed);
+        const limit = shooting(foe) ? reach : leash;
+        if (this.x < limit || dir < 0) this.walk(dt, Math.min(stop, limit), s.kind === 'melee' ? foe.y : undefined, s.speed);
         else this.state = 'idle';
       }
     } else if (Math.abs(this.x - this.rally) > 3) this.walk(dt, this.rally, undefined, s.speed);

@@ -1,4 +1,520 @@
+/* Shaxmat dvigateli: 0x88 taxta, to'liq qoidalar, alpha-beta qidiruv. DOM'ga bog'liq emas. */
+var Chess = (function () {
+  'use strict';
+  var P = 1, N = 2, B = 3, R = 4, Q = 5, K = 6;
+  var VAL = [0, 100, 320, 330, 500, 900, 0];
+  var DN = [-33, -31, -18, -14, 14, 18, 31, 33], DK = [-17, -16, -15, -1, 1, 15, 16, 17];
+  var DB = [-17, -15, 15, 17], DR = [-16, -1, 1, 16];
+  var MASK = new Uint8Array(128).fill(15);
+  MASK[116] = 12; MASK[112] = 13; MASK[119] = 14; MASK[4] = 3; MASK[0] = 7; MASK[7] = 11;
+  var MATE = 30000, INF = 32000, LET = ['', '', 'N', 'B', 'R', 'Q', 'K'];
+  var FILES = 'abcdefgh';
+  var mk = function (f, t, p, fl) { return f | (t << 7) | (p << 14) | (fl << 17); };
+  var sqName = function (s) { return FILES[s & 7] + (8 - (s >> 4)); };
+  var idx = function (side) { return side > 0 ? 0 : 1; };
+
+  function Game() {
+    this.b = new Int8Array(128); this.side = 1; this.cast = 15; this.ep = -1; this.half = 0; this.full = 1;
+    this.ksq = [116, 4]; this.stack = [];
+  }
+  Game.START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  Game.fromFEN = function (fen) {
+    var g = new Game(), parts = fen.split(' '), rows = parts[0].split('/'), i, r, f, c;
+    var map = { p: 1, n: 2, b: 3, r: 4, q: 5, k: 6 };
+    for (r = 0; r < 8; r++) {
+      f = 0;
+      for (i = 0; i < rows[r].length; i++) {
+        c = rows[r][i];
+        if (c >= '1' && c <= '8') f += +c;
+        else {
+          var t = map[c.toLowerCase()], s = c === c.toLowerCase() ? -1 : 1;
+          g.b[r * 16 + f] = s * t; if (t === K) g.ksq[idx(s)] = r * 16 + f; f++;
+        }
+      }
+    }
+    g.side = parts[1] === 'b' ? -1 : 1;
+    g.cast = 0; var cs = parts[2] || '-';
+    if (cs.indexOf('K') >= 0) g.cast |= 1; if (cs.indexOf('Q') >= 0) g.cast |= 2;
+    if (cs.indexOf('k') >= 0) g.cast |= 4; if (cs.indexOf('q') >= 0) g.cast |= 8;
+    g.ep = -1;
+    if (parts[3] && parts[3] !== '-') g.ep = (8 - +parts[3][1]) * 16 + FILES.indexOf(parts[3][0]);
+    g.half = +parts[4] || 0; g.full = +parts[5] || 1;
+    return g;
+  };
+  Game.prototype.toFEN = function () {
+    var out = [], r, f, e, c, p, letters = ' pnbrqk';
+    for (r = 0; r < 8; r++) {
+      var row = ''; e = 0;
+      for (f = 0; f < 8; f++) {
+        p = this.b[r * 16 + f];
+        if (!p) { e++; continue; }
+        if (e) { row += e; e = 0; }
+        c = letters[Math.abs(p)]; row += p > 0 ? c.toUpperCase() : c;
+      }
+      if (e) row += e; out.push(row);
+    }
+    var cs = (this.cast & 1 ? 'K' : '') + (this.cast & 2 ? 'Q' : '') + (this.cast & 4 ? 'k' : '') + (this.cast & 8 ? 'q' : '');
+    return out.join('/') + ' ' + (this.side > 0 ? 'w' : 'b') + ' ' + (cs || '-') + ' ' + (this.ep < 0 ? '-' : sqName(this.ep)) + ' ' + this.half + ' ' + this.full;
+  };
+  /* Takrorlanish uchun: yurish soni olib tashlangan pozitsiya kaliti. */
+  Game.prototype.key = function () { return this.toFEN().split(' ').slice(0, 4).join(' '); };
+
+  Game.prototype.attacked = function (sq, by) {
+    var b = this.b, i, d, t, p;
+    if (by > 0) {
+      t = sq + 15; if (!(t & 0x88) && b[t] === P) return true;
+      t = sq + 17; if (!(t & 0x88) && b[t] === P) return true;
+    } else {
+      t = sq - 15; if (!(t & 0x88) && b[t] === -P) return true;
+      t = sq - 17; if (!(t & 0x88) && b[t] === -P) return true;
+    }
+    for (i = 0; i < 8; i++) { t = sq + DN[i]; if (!(t & 0x88) && b[t] === by * N) return true; }
+    for (i = 0; i < 8; i++) { t = sq + DK[i]; if (!(t & 0x88) && b[t] === by * K) return true; }
+    for (i = 0; i < 4; i++) {
+      d = DB[i]; t = sq + d;
+      while (!(t & 0x88)) { p = b[t]; if (p) { if (p === by * B || p === by * Q) return true; break; } t += d; }
+      d = DR[i]; t = sq + d;
+      while (!(t & 0x88)) { p = b[t]; if (p) { if (p === by * R || p === by * Q) return true; break; } t += d; }
+    }
+    return false;
+  };
+  Game.prototype.inCheck = function () { return this.attacked(this.ksq[idx(this.side)], -this.side); };
+
+  Game.prototype.gen = function (capOnly) {
+    var out = [], b = this.b, s = this.side, sq, p, t, i, d, to, q, dirs, slide, fw, r, promoRow, startRow, pr;
+    var PROMOS = [5, 4, 3, 2];
+    for (sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      p = b[sq];
+      if (!p || (p > 0) !== (s > 0)) continue;
+      t = p > 0 ? p : -p;
+      if (t === P) {
+        fw = s > 0 ? -16 : 16; startRow = s > 0 ? 6 : 1; promoRow = s > 0 ? 0 : 7; r = sq >> 4;
+        to = sq + fw;
+        if (!(to & 0x88) && b[to] === 0) {
+          if ((to >> 4) === promoRow) { for (pr = 0; pr < 4; pr++) out.push(mk(sq, to, PROMOS[pr], 0)); }
+          else if (!capOnly) { out.push(mk(sq, to, 0, 0)); if (r === startRow && b[to + fw] === 0) out.push(mk(sq, to + fw, 0, 4)); }
+        }
+        for (i = -1; i <= 1; i += 2) {
+          to = sq + fw + i; if (to & 0x88) continue;
+          q = b[to];
+          if (q !== 0 && (q > 0) !== (s > 0)) {
+            if ((to >> 4) === promoRow) { for (pr = 0; pr < 4; pr++) out.push(mk(sq, to, PROMOS[pr], 0)); }
+            else out.push(mk(sq, to, 0, 0));
+          } else if (to === this.ep && q === 0) out.push(mk(sq, to, 0, 1));
+        }
+      } else if (t === N || t === K) {
+        dirs = t === N ? DN : DK;
+        for (i = 0; i < 8; i++) {
+          to = sq + dirs[i]; if (to & 0x88) continue;
+          q = b[to];
+          if (q === 0) { if (!capOnly) out.push(mk(sq, to, 0, 0)); }
+          else if ((q > 0) !== (s > 0)) out.push(mk(sq, to, 0, 0));
+        }
+        if (t === K && !capOnly) {
+          var opp = -s;
+          if (s > 0 && sq === 116) {
+            if ((this.cast & 1) && !b[117] && !b[118] && b[119] === R && !this.attacked(116, opp) && !this.attacked(117, opp) && !this.attacked(118, opp)) out.push(mk(116, 118, 0, 2));
+            if ((this.cast & 2) && !b[115] && !b[114] && !b[113] && b[112] === R && !this.attacked(116, opp) && !this.attacked(115, opp) && !this.attacked(114, opp)) out.push(mk(116, 114, 0, 3));
+          } else if (s < 0 && sq === 4) {
+            if ((this.cast & 4) && !b[5] && !b[6] && b[7] === -R && !this.attacked(4, opp) && !this.attacked(5, opp) && !this.attacked(6, opp)) out.push(mk(4, 6, 0, 2));
+            if ((this.cast & 8) && !b[3] && !b[2] && !b[1] && b[0] === -R && !this.attacked(4, opp) && !this.attacked(3, opp) && !this.attacked(2, opp)) out.push(mk(4, 2, 0, 3));
+          }
+        }
+      } else {
+        dirs = t === B ? DB : t === R ? DR : DK;
+        var n = t === Q ? 8 : 4;
+        for (i = 0; i < n; i++) {
+          d = t === Q ? DK[i] : dirs[i]; to = sq + d;
+          while (!(to & 0x88)) {
+            q = b[to];
+            if (q === 0) { if (!capOnly) out.push(mk(sq, to, 0, 0)); }
+            else { if ((q > 0) !== (s > 0)) out.push(mk(sq, to, 0, 0)); break; }
+            to += d;
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  Game.prototype.make = function (m) {
+    var from = m & 127, to = (m >> 7) & 127, promo = (m >> 14) & 7, flag = m >> 17;
+    var b = this.b, p = b[from], s = this.side, capSq = to, cap = b[to];
+    if (flag === 1) { capSq = to + (s > 0 ? 16 : -16); cap = b[capSq]; b[capSq] = 0; }
+    this.stack.push([m, p, cap, capSq, this.cast, this.ep, this.half, this.full]);
+    b[to] = promo ? s * promo : p; b[from] = 0;
+    if (flag === 2) { b[to - 1] = b[to + 1]; b[to + 1] = 0; }
+    else if (flag === 3) { b[to + 1] = b[to - 2]; b[to - 2] = 0; }
+    var t = p > 0 ? p : -p;
+    if (t === K) this.ksq[idx(s)] = to;
+    this.cast &= MASK[from] & MASK[to];
+    this.ep = flag === 4 ? (from + to) >> 1 : -1;
+    this.half = (t === P || cap) ? 0 : this.half + 1;
+    if (s < 0) this.full++;
+    this.side = -s;
+  };
+  Game.prototype.unmake = function () {
+    var u = this.stack.pop(), m = u[0], from = m & 127, to = (m >> 7) & 127, flag = m >> 17, b = this.b, p = u[1];
+    this.side = -this.side;
+    b[from] = p; b[to] = 0;
+    if (flag === 1) b[u[3]] = u[2]; else b[to] = u[2];
+    if (flag === 2) { b[to + 1] = b[to - 1]; b[to - 1] = 0; }
+    else if (flag === 3) { b[to - 2] = b[to + 1]; b[to + 1] = 0; }
+    if ((p > 0 ? p : -p) === K) this.ksq[idx(this.side)] = from;
+    this.cast = u[4]; this.ep = u[5]; this.half = u[6]; this.full = u[7];
+  };
+  Game.prototype.legal = function () {
+    var ms = this.gen(false), out = [], i, me = this.side;
+    for (i = 0; i < ms.length; i++) {
+      this.make(ms[i]);
+      if (!this.attacked(this.ksq[idx(me)], -me)) out.push(ms[i]);
+      this.unmake();
+    }
+    return out;
+  };
+  Game.prototype.hasLegal = function () {
+    var ms = this.gen(false), i, me = this.side, ok = false;
+    for (i = 0; i < ms.length && !ok; i++) {
+      this.make(ms[i]);
+      ok = !this.attacked(this.ksq[idx(me)], -me);
+      this.unmake();
+    }
+    return ok;
+  };
+  Game.prototype.perft = function (d) {
+    if (d === 0) return 1;
+    var ms = this.gen(false), n = 0, i, me = this.side;
+    for (i = 0; i < ms.length; i++) {
+      this.make(ms[i]);
+      if (!this.attacked(this.ksq[idx(me)], -me)) n += d === 1 ? 1 : this.perft(d - 1);
+      this.unmake();
+    }
+    return n;
+  };
+  Game.prototype.insufficient = function () {
+    var b = this.b, sq, minors = 0, bishopsSq = [], knights = 0;
+    for (sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      var t = Math.abs(b[sq]);
+      if (t === P || t === R || t === Q) return false;
+      if (t === N) { knights++; minors++; }
+      if (t === B) { bishopsSq.push(((sq >> 4) + (sq & 7)) & 1); minors++; }
+    }
+    if (minors <= 1) return true;
+    if (knights === 0) return bishopsSq.every(function (c) { return c === bishopsSq[0]; });
+    return false;
+  };
+  /* Yurishni standart yozuvda (SAN) qaytaradi. Yurishdan oldin chaqiriladi. */
+  Game.prototype.san = function (m) {
+    var from = m & 127, to = (m >> 7) & 127, promo = (m >> 14) & 7, flag = m >> 17;
+    var p = Math.abs(this.b[from]), base, cap = this.b[to] !== 0 || flag === 1;
+    if (flag === 2) base = 'O-O';
+    else if (flag === 3) base = 'O-O-O';
+    else if (p === P) { base = (cap ? FILES[from & 7] + 'x' : '') + sqName(to); if (promo) base += '=' + LET[promo]; }
+    else {
+      base = LET[p];
+      var others = this.legal().filter(function (o) { return o !== m && ((o >> 7) & 127) === to && Math.abs(this.b[o & 127]) === p; }, this);
+      if (others.length) {
+        var sameFile = others.some(function (o) { return (o & 7) === (from & 7); });
+        var sameRank = others.some(function (o) { return ((o & 127) >> 4) === (from >> 4); });
+        if (!sameFile) base += FILES[from & 7]; else if (!sameRank) base += (8 - (from >> 4)); else base += sqName(from);
+      }
+      base += (cap ? 'x' : '') + sqName(to);
+    }
+    this.make(m);
+    var chk = this.inCheck(), has = this.hasLegal();
+    this.unmake();
+    return base + (chk ? (has ? '+' : '#') : '');
+  };
+
+  /* ---------- Baholash ---------- */
+  Game.prototype.evaluate = function () {
+    var b = this.b, sq, p, t, s, r, f, rp, c, score = 0, npm = 0, wb = 0, bb = 0, kmg = [0, 0], keg = [0, 0], dist;
+    for (sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      p = b[sq]; if (!p) continue;
+      s = p > 0 ? 1 : -1; t = p > 0 ? p : -p; r = sq >> 4; f = sq & 7;
+      rp = s > 0 ? 7 - r : r;
+      dist = Math.max(Math.abs(f - 3.5), Math.abs(r - 3.5)); c = 3 - (dist - 0.5);
+      var v = VAL[t];
+      if (t === P) { v += rp * rp * 2 + (f === 3 || f === 4 ? 6 * Math.min(rp, 4) / 4 * 2 : f === 2 || f === 5 ? 3 : 0) - (f === 0 || f === 7 ? 6 : 0); }
+      else if (t === N) { v += 12 * c - (rp === 0 ? 10 : 0); npm += VAL[N]; }
+      else if (t === B) { v += 6 * c + (rp > 0 ? 6 : 0); npm += VAL[B]; if (s > 0) wb++; else bb++; }
+      else if (t === R) { v += (rp === 6 ? 18 : 0) + (f === 3 || f === 4 ? 4 : 0); npm += VAL[R]; }
+      else if (t === Q) { v += 2 * c - (rp === 0 ? 0 : 0); npm += VAL[Q]; }
+      else { kmg[s > 0 ? 0 : 1] = -rp * 14 - c * 4 - ((f === 0 || f === 7) ? 0 : 0); keg[s > 0 ? 0 : 1] = c * 14 + rp * 2; v = 0; }
+      score += s * v;
+    }
+    if (wb >= 2) score += 30; if (bb >= 2) score -= 30;
+    var ph = Math.max(0, Math.min(1, npm / 6400));
+    score += (kmg[0] * ph + keg[0] * (1 - ph)) - (kmg[1] * ph + keg[1] * (1 - ph));
+    return (this.side > 0 ? score : -score) | 0;
+  };
+
+  /* ---------- Qidiruv ---------- */
+  var nodes, deadline, stopped, history = new Int32Array(128 * 128);
+  function order(g, ms, first) {
+    var b = g.b, sc = new Array(ms.length), i, m, to, cap;
+    for (i = 0; i < ms.length; i++) {
+      m = ms[i]; to = (m >> 7) & 127; cap = b[to];
+      if (m === first) sc[i] = 1e7;
+      else if (cap !== 0 || (m >> 17) === 1) sc[i] = 1e5 + VAL[Math.abs(cap) || 1] * 10 - VAL[Math.abs(b[m & 127])] / 10 + (((m >> 14) & 7) ? 5000 : 0);
+      else if ((m >> 14) & 7) sc[i] = 9e4;
+      else sc[i] = history[(m & 127) * 128 + to];
+    }
+    var ids = ms.map(function (_, k) { return k; });
+    ids.sort(function (x, y) { return sc[y] - sc[x]; });
+    return ids.map(function (k) { return ms[k]; });
+  }
+  Game.prototype.quiesce = function (alpha, beta, qd) {
+    nodes++; if ((nodes & 2047) === 0 && Date.now() > deadline) stopped = true;
+    if (stopped) return 0;
+    var stand = this.evaluate();
+    if (stand >= beta) return stand;
+    if (qd > 8) return stand;
+    if (stand > alpha) alpha = stand;
+    var ms = order(this, this.gen(true), 0), i, me = this.side, sc;
+    for (i = 0; i < ms.length; i++) {
+      this.make(ms[i]);
+      if (this.attacked(this.ksq[idx(me)], -me)) { this.unmake(); continue; }
+      sc = -this.quiesce(-beta, -alpha, qd + 1);
+      this.unmake();
+      if (stopped) return 0;
+      if (sc >= beta) return sc;
+      if (sc > alpha) alpha = sc;
+    }
+    return alpha;
+  };
+  Game.prototype.negamax = function (depth, alpha, beta, ply) {
+    nodes++; if ((nodes & 2047) === 0 && Date.now() > deadline) stopped = true;
+    if (stopped) return 0;
+    if (this.half >= 100) return 0;
+    var chk = this.inCheck();
+    if (chk && ply < 24) depth++;
+    if (depth <= 0) return this.quiesce(alpha, beta, 0);
+    var ms = order(this, this.gen(false), 0), i, me = this.side, best = -INF, legal = 0, sc, m;
+    for (i = 0; i < ms.length; i++) {
+      m = ms[i];
+      this.make(m);
+      if (this.attacked(this.ksq[idx(me)], -me)) { this.unmake(); continue; }
+      legal++;
+      sc = -this.negamax(depth - 1, -beta, -alpha, ply + 1);
+      this.unmake();
+      if (stopped) return 0;
+      if (sc > best) best = sc;
+      if (sc > alpha) alpha = sc;
+      if (alpha >= beta) { if (this.b[(m >> 7) & 127] === 0) history[(m & 127) * 128 + ((m >> 7) & 127)] += depth * depth; break; }
+    }
+    if (!legal) return chk ? -MATE + ply : 0;
+    return best;
+  };
+  /* opts: {depth, time, noise, keys}. Qaytaradi {move, score, depth}. */
+  Game.prototype.search = function (opts) {
+    var root = this.legal(), me = this.side, i, m, sc, depth;
+    if (!root.length) return null;
+    if (root.length === 1) return { move: root[0], score: 0, depth: 0 };
+    nodes = 0; stopped = false; deadline = Date.now() + (opts.time || 1000); history.fill(0);
+    var keys = opts.keys || [], self = this;
+    var repAdjust = function (move, score) {
+      self.make(move); var k = self.key(); self.unmake();
+      var n = 0, j; for (j = 0; j < keys.length; j++) if (keys[j] === k) n++;
+      if (n >= 2) return 0;
+      if (n === 1 && score > 40) return score - 40;
+      return score;
+    };
+    if (opts.noise) {
+      var bestM = root[0], bestS = -1e9;
+      for (i = 0; i < root.length; i++) {
+        m = root[i]; this.make(m);
+        sc = -this.negamax((opts.depth || 1) - 1, -INF, INF, 1);
+        this.unmake();
+        if (stopped) break;
+        sc = repAdjust(m, sc) + (Math.random() * 2 - 1) * opts.noise;
+        if (sc > bestS) { bestS = sc; bestM = m; }
+      }
+      return { move: bestM, score: bestS | 0, depth: opts.depth || 1 };
+    }
+    var best = root[0], bestScore = 0, done = 0, prev = 0;
+    for (depth = 1; depth <= (opts.depth || 4); depth++) {
+      var alpha = -INF, curBest = null, curScore = -INF;
+      root = order(this, root, prev);
+      for (i = 0; i < root.length; i++) {
+        m = root[i]; this.make(m);
+        sc = -this.negamax(depth - 1, -INF, -alpha, 1);
+        this.unmake();
+        if (stopped) break;
+        sc = repAdjust(m, sc);
+        if (sc > curScore) { curScore = sc; curBest = m; }
+        if (sc > alpha) alpha = sc;
+      }
+      if (stopped) { if (curBest !== null && done > 0 && curScore > bestScore + 150) { best = curBest; bestScore = curScore; } break; }
+      best = curBest; bestScore = curScore; prev = best; done = depth;
+      if (Math.abs(bestScore) > MATE - 100) break;
+    }
+    return { move: best, score: bestScore, depth: done };
+  };
+
+  var api = { Game: Game, sqName: sqName, FILES: FILES, MATE: MATE };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  return api;
+})();
+
+/* Lobbi mantig'i: sof (Cloudflare'ga bog'liq emas), shuning uchun Node'da to'liq sinab ko'rish mumkin.
+ * Har bir metod { out: [[pid, xabar], ...], save: bool } qaytaradi. pid '*' -> hammaga snapshot. */
+var LobbyLogic = (function (Chess) {
+  'use strict';
+  var IDLE_LOBBY = 30 * 60 * 1000, IDLE_OVER = 20 * 60 * 1000, IDLE_PLAY = 8 * 3600 * 1000;
+  var ENVS = ['aquarium', 'wooden', 'royal', 'space', 'nature'];
+  var clean = function (s, n, d) { s = String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n); return s || d; };
+
+  function create(code, now) {
+    return { code: code, created: now, touched: now, phase: 'lobby', cfg: { color: 'w', env: 'wooden', time: 0 }, host: null, guest: null,
+      fen: Chess.Game.START, moves: [], keys: [], turn: 1, clock: null, result: null, drawOffer: null, rematch: { host: false, guest: false }, ver: 1 };
+  }
+  function seatOf(s, pid) { return s.host && s.host.pid === pid ? 'host' : s.guest && s.guest.pid === pid ? 'guest' : null; }
+  function colorOf(s, role) { var p = s[role]; return p && p.color; }
+  function remaining(s, now) {
+    if (!s.clock) return null;
+    var c = { w: s.clock.w, b: s.clock.b };
+    if (s.phase === 'play') { var run = s.turn > 0 ? 'w' : 'b'; c[run] = Math.max(0, c[run] - (now - s.clock.ts)); }
+    return c;
+  }
+  function snapshot(s, pid, now, online) {
+    var role = seatOf(s, pid), pl = function (p) { return p ? { name: p.name, avatar: p.avatar, ready: !!p.ready, online: !!(online && online[p.pid]), color: p.color || null } : null; };
+    return { t: 'state', code: s.code, you: role, phase: s.phase, cfg: s.cfg, players: { host: pl(s.host), guest: pl(s.guest) }, myColor: role ? colorOf(s, role) : null,
+      fen: s.fen, moves: s.moves, clock: remaining(s, now), running: s.phase === 'play' && s.clock ? (s.turn > 0 ? 'w' : 'b') : null,
+      result: s.result, drawOffer: s.drawOffer, rematch: [!!s.rematch.host, !!s.rematch.guest], ver: s.ver, now: now };
+  }
+  var R = function (out, save) { return { out: out || [], save: save !== false }; };
+  var errMsg = function (pid, code, msg) { return R([[pid, { t: 'err', code: code, msg: msg }]], false); };
+
+  function hello(s, m, now) {
+    var pid = clean(m.pid, 40, ''); if (pid.length < 6) return errMsg(pid, 'pid', "Noto'g'ri o'yinchi identifikatori");
+    var name = clean(m.name, 18, "O'yinchi"), avatar = clean(m.avatar, 8, '🙂');
+    s.touched = now;
+    var role = seatOf(s, pid);
+    if (role) { s[role].name = name; s[role].avatar = avatar; return R([['*', null]]); }
+    if (s.phase === 'closed') return errMsg(pid, 'none', 'Bu lobbi yopilgan');
+    if (!s.host) { s.host = { pid: pid, name: name, avatar: avatar, ready: false }; s.ver++; return R([['*', null]]); }
+    if (s.guest) return errMsg(pid, 'full', "Lobbi to'la: faqat 2 ta o'yinchi bo'lishi mumkin");
+    if (s.phase !== 'lobby') return errMsg(pid, 'full', "O'yin allaqachon boshlangan");
+    s.guest = { pid: pid, name: name, avatar: avatar, ready: false }; s.ver++;
+    return R([['*', null]]);
+  }
+  function start(s, now) {
+    var hc = s.cfg.color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : s.cfg.color;
+    s.host.color = hc; s.guest.color = hc === 'w' ? 'b' : 'w';
+    s.phase = 'play'; s.fen = Chess.Game.START; s.moves = []; s.keys = [Chess.Game.fromFEN(s.fen).key()]; s.turn = 1; s.result = null; s.drawOffer = null;
+    s.host.ready = s.guest.ready = false; s.rematch = { host: false, guest: false };
+    var ms = (s.cfg.time || 0) * 60000; s.clock = ms ? { w: ms, b: ms, ts: now } : null;
+  }
+  function finish(s, winner, reason, now) {
+    if (s.phase !== 'play') return;
+    if (s.clock) { var c = remaining(s, now); s.clock.w = c.w; s.clock.b = c.b; }
+    s.phase = 'over'; s.result = { winner: winner, reason: reason }; s.drawOffer = null; s.touched = now;
+  }
+  function move(s, role, m, now) {
+    var col = colorOf(s, role), me = col === 'w' ? 1 : -1;
+    if (s.phase !== 'play') return errMsg(s[role].pid, 'phase', "O'yin hozir faol emas");
+    if (s.turn !== me) return errMsg(s[role].pid, 'turn', 'Navbat sizniki emas');
+    if (s.clock) { var c = remaining(s, now); if (c[col] <= 0) { s.clock[col] = 0; finish(s, col === 'w' ? 'b' : 'w', 'vaqt', now); s.ver++; return R([['*', null]]); } }
+    var g = Chess.Game.fromFEN(s.fen), from = m.f | 0, to = m.to | 0, promo = m.p | 0, found = null, list = g.legal(), i, x;
+    for (i = 0; i < list.length; i++) { x = list[i]; if ((x & 127) === from && ((x >> 7) & 127) === to) { var pr = (x >> 14) & 7; if (pr === promo || (pr && !promo && pr === 5)) { found = x; break; } } }
+    if (found === null) return errMsg(s[role].pid, 'illegal', 'Bunday yurish mumkin emas');
+    var san = g.san(found);
+    if (s.clock) { var cc = remaining(s, now); s.clock.w = cc.w; s.clock.b = cc.b; s.clock.ts = now; }
+    g.make(found);
+    var k = g.key(), reps = 1, j; for (j = 0; j < s.keys.length; j++) if (s.keys[j] === k) reps++;
+    s.keys.push(k); s.fen = g.toFEN(); s.turn = g.side;
+    var chk = g.inCheck(), has = g.hasLegal();
+    s.moves.push({ f: from, t: to, p: (found >> 14) & 7, s: san });
+    s.drawOffer = null; s.touched = now; s.ver++;
+    if (!has) finish(s, chk ? col : 'd', chk ? 'mat' : 'pat', now);
+    else if (g.insufficient()) finish(s, 'd', 'material', now);
+    else if (reps >= 3) finish(s, 'd', 'takror', now);
+    else if (g.half >= 100) finish(s, 'd', '50', now);
+    return R([['*', null]]);
+  }
+  function handle(s, pid, m, now) {
+    var role = seatOf(s, pid); if (!m || typeof m !== 'object') return R([], false);
+    if (m.t === 'ping') return R([[pid, { t: 'pong', now: now }]], false);
+    if (m.t === 'hello') return hello(s, m, now);
+    if (!role) return errMsg(pid, 'seat', "Siz bu lobbida emassiz");
+    s.touched = now;
+    switch (m.t) {
+      case 'cfg':
+        if (role !== 'host' || s.phase !== 'lobby') return errMsg(pid, 'cfg', "Sozlamani faqat lobbi egasi o'zgartira oladi");
+        if (['w', 'b', 'r'].indexOf(m.color) >= 0) s.cfg.color = m.color;
+        if (ENVS.indexOf(m.env) >= 0) s.cfg.env = m.env;
+        if ([0, 1, 3, 5, 10, 15].indexOf(m.time | 0) >= 0) s.cfg.time = m.time | 0;
+        s.host.ready = false; if (s.guest) s.guest.ready = false; s.ver++; return R([['*', null]]);
+      case 'ready':
+        if (s.phase !== 'lobby') return R([], false);
+        s[role].ready = !!m.v; s.ver++;
+        if (s.host && s.guest && s.host.ready && s.guest.ready) start(s, now);
+        return R([['*', null]]);
+      case 'move': return move(s, role, m, now);
+      case 'resign':
+        if (s.phase !== 'play') return R([], false);
+        finish(s, colorOf(s, role) === 'w' ? 'b' : 'w', 'taslim', now); s.ver++; return R([['*', null]]);
+      case 'draw':
+        if (s.phase !== 'play') return R([], false);
+        s.drawOffer = colorOf(s, role); s.ver++; return R([['*', null]]);
+      case 'draw_yes':
+        if (s.phase !== 'play' || !s.drawOffer || s.drawOffer === colorOf(s, role)) return R([], false);
+        finish(s, 'd', 'kelishuv', now); s.ver++; return R([['*', null]]);
+      case 'draw_no':
+        if (!s.drawOffer) return R([], false); s.drawOffer = null; s.ver++; return R([['*', null]]);
+      case 'rematch':
+        if (s.phase !== 'over') return R([], false);
+        s.rematch[role] = true; s.ver++;
+        if (s.rematch.host && s.rematch.guest) { var a = s.host.color; s.cfg.color = a === 'w' ? 'b' : 'w'; start(s, now); }
+        return R([['*', null]]);
+      case 'leave':
+        if (s.phase === 'play') { finish(s, colorOf(s, role) === 'w' ? 'b' : 'w', 'taslim', now); s.ver++; return R([['*', null], [pid, { t: 'left' }]]); }
+        if (role === 'guest' && s.phase === 'lobby') { s.guest = null; s.host.ready = false; s.ver++; return R([['*', null], [pid, { t: 'left' }]]); }
+        if (role === 'host' && s.phase === 'lobby') { s.phase = 'closed'; s.ver++; return R([['*', null]]); }
+        if (s.phase === 'over') {
+          var other = role === 'host' ? 'guest' : 'host';
+          s.host = s[other]; s.guest = null; // qolgan o'yinchi lobbi egasi bo'ladi
+          s.phase = s.host ? 'lobby' : 'closed'; if (s.host) s.host.ready = false;
+          s.result = null; s.fen = Chess.Game.START; s.moves = []; s.keys = []; s.clock = null; s.rematch = { host: false, guest: false }; s.ver++;
+          return R([['*', null], [pid, { t: 'left' }]]);
+        }
+        return R([], false);
+    }
+    return R([], false);
+  }
+  /* Keyingi alarm vaqti (ms, absolyut) yoki null. */
+  function nextAlarm(s, now) {
+    if (s.phase === 'closed') return null;
+    var t = s.touched + (s.phase === 'lobby' ? IDLE_LOBBY : s.phase === 'over' ? IDLE_OVER : IDLE_PLAY);
+    if (s.phase === 'play' && s.clock) t = Math.min(t, now + remaining(s, now)[s.turn > 0 ? 'w' : 'b'] + 20);
+    return t;
+  }
+  function alarm(s, now) {
+    if (s.phase === 'play' && s.clock) { var c = remaining(s, now), run = s.turn > 0 ? 'w' : 'b'; if (c[run] <= 0) { s.clock[run] = 0; finish(s, run === 'w' ? 'b' : 'w', 'vaqt', now); s.ver++; return R([['*', null]]); } }
+    var idle = s.touched + (s.phase === 'lobby' ? IDLE_LOBBY : s.phase === 'over' ? IDLE_OVER : IDLE_PLAY);
+    if (now >= idle) { s.phase = 'closed'; s.ver++; return R([['*', null]]); }
+    return R([], false);
+  }
+  return { create: create, snapshot: snapshot, handle: handle, alarm: alarm, nextAlarm: nextAlarm, seatOf: seatOf };
+})(Chess);
+
+/* Bannerfall Telegram boti — Cloudflare Worker (webhook).
+ *
+ * Cloudflare'da kerakli o'zgaruvchilar (Settings > Variables and Secrets):
+ *   BOT_TOKEN  (Secret)  BotFather bergan token
+ *   SECRET     (Secret)  o'zingiz o'ylab topgan uzun so'z: faqat harf, raqam, _ va -
+ *   GAME_URL   (Text)    o'yin joylangan HTTPS manzil
+ *
+ * Deploy qilgach bir marta oching:  https://<worker-manzili>/setup?key=<SECRET>
+ */
+
+// O'yin manzili (GAME_URL o'zgaruvchisi bo'lsa, o'sha ishlatiladi).
 const DEFAULT_GAME_URL = 'https://mirsmi609-del.github.io/bannerfall/';
+const DEFAULT_CHESS_URL = 'https://mirsmi609-del.github.io/bannerfall/shaxmat.html';
 
 // Yangi o'yin qo'shish uchun shu ro'yxatga yana bitta qator yozing.
 const games = (env) => [
@@ -7,6 +523,12 @@ const games = (env) => [
     name: '🏰 Bannerfall Keep',
     about: "Qal'angizni dushman to'lqinlaridan himoya qiling!\n\n⚔️ 4 xil qo'shin\n👹 Har 10-to'lqinda boss\n🗺 4 ta qirollik\n⬆️ Qal'a, minora va askarlarni kuchaytirish",
     url: env.GAME_URL || DEFAULT_GAME_URL
+  },
+  {
+    id: 'shaxmat',
+    name: '♟ Shaxmat 3D',
+    about: "3D muhitlarda shaxmat!\n\n🤖 Botga qarshi: cheksiz Level (Oson / Qiyin / Juda qiyin)\n👤 Ikki kishi bitta qurilmada\n🌐 Online: 5 xonali kod bilan do'stingiz bilan o'ynang\n🐠 Akvarium, Yog'och, Qirollik, Kosmos, Tabiat",
+    url: env.CHESS_URL || DEFAULT_CHESS_URL
   }
 ];
 
@@ -40,6 +562,7 @@ async function handle(env, update) {
   }
   const m = update.message;
   if (!m || !m.text) return;
+  // web_app tugmalari faqat shaxsiy chatda ishlaydi.
   if (m.chat.type !== 'private') {
     if (/^\/(start|games)/.test(m.text)) return api(env, 'sendMessage', { chat_id: m.chat.id, text: "O'ynash uchun botga shaxsiy xabar yozing." });
     return;
@@ -47,9 +570,120 @@ async function handle(env, update) {
   return api(env, 'sendMessage', { chat_id: m.chat.id, ...listMessage(env) });
 }
 
-export default {
-  async fetch(request, env) {
+// "bot token", "bot_token", "Bot-Token" kabi yozilgan nomlar ham BOT_TOKEN deb olinadi.
+function normalizeEnv(raw) {
+  const out = { ...raw };
+  for (const k of Object.keys(raw)) {
+    const n = k.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+    if (!(n in out)) out[n] = raw[k];
+  }
+  return out;
+}
+
+
+/* ===================== ONLINE LOBBI (Durable Object) ===================== */
+import { DurableObject } from 'cloudflare:workers';
+
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type' };
+const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...CORS } });
+const codeOk = (c) => /^[0-9]{5}$/.test(c || '');
+const stub = (env, code) => env.LOBBY.get(env.LOBBY.idFromName('lobby-' + code));
+
+async function lobbyRoute(request, env, url) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+  if (!env.LOBBY) return json({ ok: false, error: 'server' }, 500);
+  if (url.pathname === '/api/create' && request.method === 'POST') {
+    for (let i = 0; i < 25; i++) {
+      const code = String(10000 + Math.floor(Math.random() * 90000));
+      const r = await stub(env, code).fetch('https://lobby/init?code=' + code);
+      if (r.status === 200) return json({ ok: true, code });
+    }
+    return json({ ok: false, error: 'busy' }, 503);
+  }
+  const m = url.pathname.match(/^\/api\/lobby\/(\d{5})$/);
+  if (m) { const r = await stub(env, m[1]).fetch('https://lobby/info?pid=' + encodeURIComponent((url.searchParams.get('pid') || '').slice(0, 40))); return json(await r.json(), 200); }
+  if (url.pathname === '/ws') {
+    const code = url.searchParams.get('code');
+    if (!codeOk(code) || request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 400 });
+    return stub(env, code).fetch('https://lobby/ws', request);
+  }
+  return json({ ok: false, error: 'notfound' }, 404);
+}
+
+export class Lobby extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env); this.s = null; this.loaded = false;
+    ctx.blockConcurrencyWhile(async () => { this.s = (await ctx.storage.get('s')) || null; this.loaded = true; });
+  }
+  online() { const o = {}; for (const ws of this.ctx.getWebSockets()) { const a = ws.deserializeAttachment(); if (a && a.pid) o[a.pid] = true; } return o; }
+  async persist() {
+    const s = this.s;
+    if (!s || s.phase === 'closed') { await this.ctx.storage.deleteAlarm(); if (s) await this.ctx.storage.put('s', s); return; }
+    await this.ctx.storage.put('s', s);
+    const at = LobbyLogic.nextAlarm(s, Date.now()); if (at) await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 50));
+  }
+  broadcast(pid, out) {
+    const now = Date.now(), on = this.online();
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment(); if (!a) continue;
+      for (const [to, msg] of out) {
+        if (to === '*') { try { ws.send(JSON.stringify(LobbyLogic.snapshot(this.s, a.pid, now, on))); } catch (e) {} }
+        else if (to === a.pid) { try { ws.send(JSON.stringify(msg)); } catch (e) {} }
+      }
+    }
+  }
+  async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === '/init') {
+      if (this.s && this.s.phase !== 'closed') return new Response('taken', { status: 409 });
+      this.s = LobbyLogic.create(url.searchParams.get('code'), Date.now()); await this.persist(); return new Response('ok');
+    }
+    if (url.pathname === '/info') {
+      const s = this.s; if (!s || s.phase === 'closed') return Response.json({ ok: false, error: 'none' });
+      const pid = url.searchParams.get('pid') || '-'; const member = !!((s.host && s.host.pid === pid) || (s.guest && s.guest.pid === pid));
+      return Response.json({ ok: true, full: !!(s.host && s.guest), member, phase: s.phase });
+    }
+    if (url.pathname === '/ws') {
+      const pair = new WebSocketPair(), [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server); server.serializeAttachment({ pid: null });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    return new Response('not found', { status: 404 });
+  }
+  async webSocketMessage(ws, data) {
+    let m; try { m = JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data)); } catch (e) { return; }
+    if (!m || typeof m !== 'object') return;
+    if (!this.s || this.s.phase === 'closed') { ws.send(JSON.stringify({ t: 'err', code: 'none', msg: 'Lobbi topilmadi' })); return; }
+    let a = ws.deserializeAttachment() || {};
+    if (!a.pid) {
+      if (m.t !== 'hello') return;
+      const r = LobbyLogic.handle(this.s, String(m.pid || ''), m, Date.now());
+      if (r.out.some(([to, x]) => to !== '*' && x.t === 'err')) { for (const [, x] of r.out) ws.send(JSON.stringify(x)); return; }
+      a = { pid: String(m.pid).slice(0, 40) }; ws.serializeAttachment(a);
+      // eski ulanishni yopish (qayta ulanish)
+      for (const o of this.ctx.getWebSockets()) { if (o !== ws) { const oa = o.deserializeAttachment(); if (oa && oa.pid === a.pid) { try { o.serializeAttachment({ pid: null }); o.close(1000, 'replaced'); } catch (e) {} } } }
+      await this.persist(); this.broadcast(a.pid, r.out); return;
+    }
+    const r = LobbyLogic.handle(this.s, a.pid, m, Date.now());
+    if (r.save) await this.persist();
+    this.broadcast(a.pid, r.out);
+  }
+  async webSocketClose(ws) { try { ws.serializeAttachment({ pid: null }); ws.close(); } catch (e) {} if (this.s && this.s.phase !== 'closed') this.broadcast(null, [['*', null]]); }
+  async webSocketError(ws) { await this.webSocketClose(ws); }
+  async alarm() {
+    if (!this.s) return;
+    const r = LobbyLogic.alarm(this.s, Date.now());
+    if (r.save) { this.broadcast(null, r.out); }
+    if (this.s.phase === 'closed') { for (const ws of this.ctx.getWebSockets()) { try { ws.close(1000, 'closed'); } catch (e) {} } await this.ctx.storage.deleteAll(); this.s = null; return; }
+    await this.persist();
+  }
+}
+
+export default {
+  async fetch(request, rawEnv) {
+    const env = normalizeEnv(rawEnv);
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/') || url.pathname === '/ws') return lobbyRoute(request, rawEnv, url);
     if (!env.BOT_TOKEN || !env.SECRET) return new Response("BOT_TOKEN yoki SECRET sozlanmagan.", { status: 500 });
 
     if (url.pathname === '/setup') {
@@ -66,6 +700,7 @@ export default {
     }
 
     if (url.pathname === '/webhook' && request.method === 'POST') {
+      // Faqat Telegramdan kelgan so'rovlar qabul qilinadi.
       if (request.headers.get('x-telegram-bot-api-secret-token') !== env.SECRET) return new Response('forbidden', { status: 403 });
       try { await handle(env, await request.json()); } catch (e) { console.log(String(e)); }
       return new Response('ok');

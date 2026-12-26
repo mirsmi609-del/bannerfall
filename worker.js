@@ -515,6 +515,7 @@ var LobbyLogic = (function (Chess) {
 // O'yin manzili (GAME_URL o'zgaruvchisi bo'lsa, o'sha ishlatiladi).
 const DEFAULT_GAME_URL = 'https://mirsmi609-del.github.io/bannerfall/';
 const DEFAULT_CHESS_URL = 'https://mirsmi609-del.github.io/bannerfall/shaxmat.html';
+const DEFAULT_BLOCK_URL = 'https://mirsmi609-del.github.io/bannerfall/blockblast.html';
 
 // Yangi o'yin qo'shish uchun shu ro'yxatga yana bitta qator yozing.
 const games = (env) => [
@@ -529,6 +530,12 @@ const games = (env) => [
     name: '♟ Shaxmat 3D',
     about: "3D muhitlarda shaxmat!\n\n🤖 Botga qarshi: cheksiz Level (Oson / Qiyin / Juda qiyin)\n👤 Ikki kishi bitta qurilmada\n🌐 Online: 5 xonali kod bilan do'stingiz bilan o'ynang\n🐠 Akvarium, Yog'och, Qirollik, Kosmos, Tabiat",
     url: env.CHESS_URL || DEFAULT_CHESS_URL
+  },
+  {
+    id: 'blockblast',
+    name: '🧱 Block Blast',
+    about: "Rangli bloklarni 8×8 taxtaga joylang!\n\n💥 To'la qator va ustunlar yo'qoladi\n🔥 Ketma-ket tozalash KOMBO beradi\n🏆 Rekordingizni yangilang",
+    url: env.BLOCK_URL || DEFAULT_BLOCK_URL
   }
 ];
 

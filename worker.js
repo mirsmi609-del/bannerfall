@@ -553,22 +553,183 @@ const listMessage = (env) => ({
   reply_markup: { inline_keyboard: games(env).map((g) => [{ text: g.name, callback_data: 'game:' + g.id }]) }
 });
 
+/* ===================== ADMIN PANEL ===================== */
+// Cloudflare'da ADMIN_ID o'zgaruvchisi: sizning Telegram ID raqamingiz (botga /id yozing).
+const isAdmin = (env, id) => String(env.ADMIN_ID || '').split(',').map((x) => x.trim()).includes(String(id));
+
+// Foydalanuvchilar lobbilardan alohida, bitta obyektda saqlanadi.
+const store = (env) => env.LOBBY.get(env.LOBBY.idFromName('admin-users'));
+async function adminCall(env, path, data) {
+  const r = await store(env).fetch('https://lobby/admin/' + path, { method: 'POST', body: JSON.stringify(data || {}) });
+  return r.json();
+}
+async function track(env, userId, game) {
+  try { await adminCall(env, 'track', { id: userId, game }); } catch (e) { console.log('track', String(e)); }
+}
+
+const DAY = 86400000, TZ = 5 * 3600000; // Toshkent vaqti
+const dayOf = (t) => Math.floor((t + TZ) / DAY);
+
+const backRow = [{ text: '⬅️ Admin panel', callback_data: 'adm:home' }];
+const panel = {
+  text: '🛠 Admin panel',
+  reply_markup: { inline_keyboard: [
+    [{ text: '📊 Statistika', callback_data: 'adm:stats' }],
+    [{ text: '📢 Barchaga habar', callback_data: 'adm:ask' }]
+  ] }
+};
+
+function statsText(env, x) {
+  const lines = games(env).map((g) => `${g.name}: ${x.games[g.id] || 0}`);
+  return `📊 Statistika\n\n👥 Jami foydalanuvchi: ${x.total}\n🆕 Bugun yangi: ${x.newToday}\n🆕 7 kunda yangi: ${x.newWeek}\n` +
+    `🔥 Bugun faol: ${x.activeToday}\n🔥 7 kunda faol: ${x.activeWeek}\n🚫 Botni bloklagan: ${x.blocked}\n\n` +
+    `🎮 O'yin sahifasi ochilgan (marta):\n${lines.join('\n')}` +
+    (x.job ? `\n\n📤 Habar yuborilmoqda: ${x.job.sent + x.job.failed} / ${x.job.total}` : '');
+}
+
+async function adminButton(env, q) {
+  const at = { chat_id: q.message.chat.id, message_id: q.message.message_id };
+  const show = (text, rows) => api(env, 'editMessageText', { ...at, text, reply_markup: { inline_keyboard: rows } });
+  const act = q.data.slice(4);
+  if (act === 'home') { await adminCall(env, 'cancel'); return api(env, 'editMessageText', { ...at, ...panel }); }
+  if (act === 'stats') {
+    const x = await adminCall(env, 'stats');
+    const rows = [[{ text: '🔄 Yangilash', callback_data: 'adm:stats' }], backRow];
+    if (x.job) rows.unshift([{ text: "⛔ Yuborishni to'xtatish", callback_data: 'adm:stop' }]);
+    return show(statsText(env, x), rows);
+  }
+  if (act === 'ask') {
+    await adminCall(env, 'ask');
+    return show("📢 Barchaga yuboriladigan habarni shu yerga yozing.\n\nMatn, rasm yoki video bo'lishi mumkin (bitta habar).",
+      [[{ text: '❌ Bekor qilish', callback_data: 'adm:home' }]]);
+  }
+  if (act.startsWith('send:')) {
+    const r = await adminCall(env, 'send', { msg: Number(act.slice(5)) });
+    return show(r.ok ? `📤 Yuborish boshlandi: ${r.total} kishi.\nTugagach natijasini yozaman.` :
+      r.error === 'busy' ? "⏳ Oldingi habar hali yuborilyapti. Tugashini kuting." : "Bu habar eskirgan. Qaytadan urinib ko'ring.", [backRow]);
+  }
+  if (act === 'stop') {
+    const r = await adminCall(env, 'stop');
+    return show(r.ok ? `⛔ To'xtatildi.\n✅ Yuborilgan: ${r.sent}\n❌ Yetib bormagan: ${r.failed}` : "Hozir yuborilayotgan habar yo'q.", [backRow]);
+  }
+}
+
+// Admin "Barchaga habar"ni bosgandan keyingi habari: avval ko'rsatib, tasdiq so'raladi.
+async function adminDraft(env, m) {
+  if (m.text && m.text.startsWith('/')) { await adminCall(env, 'cancel'); return false; }
+  const r = await adminCall(env, 'draft', { chat: m.chat.id, msg: m.message_id });
+  if (!r.ok) return false;
+  await api(env, 'sendMessage', {
+    chat_id: m.chat.id, reply_parameters: { message_id: m.message_id },
+    text: `Shu habar ${r.total} kishiga yuborilsinmi?`,
+    reply_markup: { inline_keyboard: [[{ text: '✅ Yuborish', callback_data: 'adm:send:' + m.message_id }, { text: '❌ Bekor', callback_data: 'adm:home' }]] }
+  });
+  return true;
+}
+
+const userList = async (db) => [...(await db.list({ prefix: 'u:' })).values()];
+
+async function adminRoute(db, path, d) {
+  const now = Date.now();
+  if (path === 'track') {
+    const key = 'u:' + d.id, u = (await db.get(key)) || { id: d.id, first: now };
+    u.last = now; delete u.blocked;
+    await db.put(key, u);
+    if (d.game) await db.put('g:' + d.game, ((await db.get('g:' + d.game)) || 0) + 1);
+    return { ok: true };
+  }
+  if (path === 'stats') {
+    const all = await userList(db), today = dayOf(now), games = {};
+    for (const [k, v] of await db.list({ prefix: 'g:' })) games[k.slice(2)] = v;
+    return {
+      total: all.length,
+      newToday: all.filter((u) => dayOf(u.first) === today).length,
+      newWeek: all.filter((u) => today - dayOf(u.first) < 7).length,
+      activeToday: all.filter((u) => dayOf(u.last) === today).length,
+      activeWeek: all.filter((u) => today - dayOf(u.last) < 7).length,
+      blocked: all.filter((u) => u.blocked).length,
+      games, job: (await db.get('job')) || null
+    };
+  }
+  if (path === 'ask') { await db.put('draft', { waiting: true }); return { ok: true }; }
+  if (path === 'cancel') { await db.delete('draft'); return { ok: true }; }
+  if (path === 'draft') {
+    const x = await db.get('draft');
+    if (!x || !x.waiting) return { ok: false };
+    await db.put('draft', { chat: d.chat, msg: d.msg });
+    return { ok: true, total: (await userList(db)).filter((u) => !u.blocked).length };
+  }
+  if (path === 'send') {
+    if (await db.get('job')) return { ok: false, error: 'busy' };
+    const x = await db.get('draft');
+    if (!x || x.msg !== d.msg) return { ok: false, error: 'old' };
+    const total = (await userList(db)).filter((u) => !u.blocked).length;
+    await db.delete('draft');
+    await db.put('job', { id: now, chat: x.chat, msg: x.msg, total, sent: 0, failed: 0, after: '' });
+    await db.setAlarm(now + 100);
+    return { ok: true, total };
+  }
+  if (path === 'stop') {
+    const job = await db.get('job');
+    if (!job) return { ok: false };
+    await db.delete('job'); await db.deleteAlarm();
+    return { ok: true, sent: job.sent, failed: job.failed };
+  }
+  return { ok: false };
+}
+
+// Habar qismlarga bo'lib yuboriladi: Telegram va Cloudflare cheklovlaridan oshmaslik uchun.
+async function sendBatch(db, env) {
+  let job = await db.get('job');
+  if (!job) return;
+  const id = job.id, batch = await db.list({ prefix: 'u:', startAfter: job.after || 'u:', limit: 25 });
+  for (const [key, u] of batch) {
+    let r = null;
+    if (!u.blocked) {
+      try { r = await api(env, 'copyMessage', { chat_id: u.id, from_chat_id: job.chat, message_id: job.msg }); }
+      catch (e) { r = { ok: false }; }
+      if (r.error_code === 429) { await db.setAlarm(Date.now() + ((r.parameters && r.parameters.retry_after) || 5) * 1000); return; }
+    }
+    job = await db.get('job');
+    if (!job || job.id !== id) return; // to'xtatilgan
+    if (r) {
+      if (r.ok) job.sent++; else job.failed++;
+      if (r.error_code === 403) await db.put(key, { ...u, blocked: true });
+    }
+    job.after = key; await db.put('job', job);
+  }
+  if (batch.size === 25) return db.setAlarm(Date.now() + 1500);
+  await db.delete('job');
+  await api(env, 'sendMessage', { chat_id: job.chat, text: `✅ Habar yuborildi.\n\nYetib bordi: ${job.sent}\nYetib bormadi: ${job.failed}`, reply_markup: { inline_keyboard: [backRow] } });
+}
+
 async function handle(env, update) {
   const q = update.callback_query;
   if (q) {
     await api(env, 'answerCallbackQuery', { callback_query_id: q.id });
     if (!q.message) return;
+    if (String(q.data).startsWith('adm:')) return isAdmin(env, q.from.id) ? adminButton(env, q) : undefined;
     const at = { chat_id: q.message.chat.id, message_id: q.message.message_id };
     if (q.data === 'list') return api(env, 'editMessageText', { ...at, ...listMessage(env) });
     const g = games(env).find((x) => 'game:' + x.id === q.data);
     if (!g) return;
+    await track(env, q.from.id, g.id);
     return api(env, 'editMessageText', {
       ...at, text: `${g.name}\n\n${g.about}`,
       reply_markup: { inline_keyboard: [[{ text: "▶️ O'ynash", web_app: { url: g.url } }], [{ text: '⬅️ Orqaga', callback_data: 'list' }]] }
     });
   }
   const m = update.message;
-  if (!m || !m.text) return;
+  if (!m) return;
+  if (m.chat.type === 'private') {
+    await track(env, m.from.id);
+    if (isAdmin(env, m.from.id)) {
+      if (m.text === '/admin') { await adminCall(env, 'cancel'); return api(env, 'sendMessage', { chat_id: m.chat.id, ...panel }); }
+      if (await adminDraft(env, m)) return;
+    }
+    if (m.text === '/id') return api(env, 'sendMessage', { chat_id: m.chat.id, text: 'Sizning ID: ' + m.from.id });
+  }
+  if (!m.text) return;
   // web_app tugmalari faqat shaxsiy chatda ishlaydi.
   if (m.chat.type !== 'private') {
     if (/^\/(start|games)/.test(m.text)) return api(env, 'sendMessage', { chat_id: m.chat.id, text: "O'ynash uchun botga shaxsiy xabar yozing." });
@@ -641,6 +802,7 @@ export class Lobby extends DurableObject {
   }
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/admin/')) return Response.json(await adminRoute(this.ctx.storage, url.pathname.slice(7), await request.json()));
     if (url.pathname === '/init') {
       if (this.s && this.s.phase !== 'closed') return new Response('taken', { status: 409 });
       this.s = LobbyLogic.create(url.searchParams.get('code'), Date.now()); await this.persist(); return new Response('ok');
@@ -678,7 +840,7 @@ export class Lobby extends DurableObject {
   async webSocketClose(ws) { try { ws.serializeAttachment({ pid: null }); ws.close(); } catch (e) {} if (this.s && this.s.phase !== 'closed') this.broadcast(null, [['*', null]]); }
   async webSocketError(ws) { await this.webSocketClose(ws); }
   async alarm() {
-    if (!this.s) return;
+    if (!this.s) return sendBatch(this.ctx.storage, normalizeEnv(this.env));
     const r = LobbyLogic.alarm(this.s, Date.now());
     if (r.save) { this.broadcast(null, r.out); }
     if (this.s.phase === 'closed') { for (const ws of this.ctx.getWebSockets()) { try { ws.close(1000, 'closed'); } catch (e) {} } await this.ctx.storage.deleteAll(); this.s = null; return; }

@@ -502,6 +502,280 @@ var LobbyLogic = (function (Chess) {
   return { create: create, snapshot: snapshot, handle: handle, alarm: alarm, nextAlarm: nextAlarm, seatOf: seatOf };
 })(Chess);
 
+/* Rus shashkasi dvigateli: 0x88 taxta, to'liq qoidalar, alpha-beta qidiruv. DOM'ga bog'liq emas. */
+var Shashka = (function () {
+  'use strict';
+  var DIRS = [-17, -15, 15, 17];
+  var MATE = 30000, INF = 32000, FILES = 'abcdefgh';
+  var name = function (s) { return FILES[s & 7] + (8 - (s >> 4)); };
+  var lastRow = function (side) { return side > 0 ? 0 : 7; };
+
+  function Game() { this.b = new Int8Array(128); this.side = 1; this.half = 0; this.stack = []; this.ksq = [0, 0]; }
+  Game.START = '.b.b.b.bb.b.b.b..b.b.b.b................w.w.w.w..w.w.w.ww.w.w.w. w 0';
+  Game.fromFEN = function (fen) {
+    var g = new Game(), p = fen.split(' '), i, v = { w: 1, W: 2, b: -1, B: -2 };
+    for (i = 0; i < 64; i++) g.b[(i >> 3) * 16 + (i & 7)] = v[p[0][i]] || 0;
+    g.side = p[1] === 'b' ? -1 : 1; g.half = +p[2] || 0;
+    return g;
+  };
+  var G = Game.prototype;
+  G.toFEN = function () {
+    var s = '', i, v;
+    for (i = 0; i < 64; i++) { v = this.b[(i >> 3) * 16 + (i & 7)]; s += v === 1 ? 'w' : v === 2 ? 'W' : v === -1 ? 'b' : v === -2 ? 'B' : '.'; }
+    return s + ' ' + (this.side > 0 ? 'w' : 'b') + ' ' + this.half;
+  };
+  G.key = function () { var f = this.toFEN(); return f.slice(0, 66); };
+
+  /* Bitta dona uchun barcha urish zanjirlari. Urilgan donalar yurish oxirigacha taxtada qoladi. */
+  G.captures = function (from, out) {
+    var b = this.b, side = this.side, v = b[from], used = {}, path = [], caps = [];
+    b[from] = 0;
+    var walk = function (sq, king) {
+      var found = false, d, dir, t, l, lands, deeper, i, nk, jump = function (land, vict, k) {
+        used[vict] = 1; caps.push(vict); path.push(land);
+        if (!walk(land, k)) out.push({ f: from, t: land, path: path.slice(), c: caps.slice(), p: (k && Math.abs(v) === 1) ? 1 : 0 });
+        path.pop(); caps.pop(); delete used[vict];
+      };
+      for (d = 0; d < 4; d++) {
+        dir = DIRS[d]; t = sq + dir;
+        if (king) while (!(t & 0x88) && !b[t]) t += dir;
+        if ((t & 0x88) || b[t] * side >= 0 || used[t]) continue;
+        lands = [];
+        for (l = t + dir; !(l & 0x88) && !b[l]; l += dir) { lands.push(l); if (!king) break; }
+        if (!lands.length) continue;
+        found = true;
+        if (!king) { nk = (lands[0] >> 4) === lastRow(side); jump(lands[0], t, nk); continue; }
+        // damka: davom etib urish mumkin bo'lgan kataklar bo'lsa, faqat o'shalarga tushadi
+        used[t] = 1; deeper = [];
+        for (i = 0; i < lands.length; i++) if (canHit(lands[i])) deeper.push(lands[i]);
+        delete used[t];
+        if (deeper.length) lands = deeper;
+        for (i = 0; i < lands.length; i++) jump(lands[i], t, true);
+      }
+      return found;
+    };
+    var canHit = function (sq) {
+      for (var d = 0; d < 4; d++) {
+        var t = sq + DIRS[d]; while (!(t & 0x88) && !b[t]) t += DIRS[d];
+        if (!(t & 0x88) && b[t] * side < 0 && !used[t] && !((t + DIRS[d]) & 0x88) && !b[t + DIRS[d]]) return true;
+      }
+      return false;
+    };
+    walk(from, Math.abs(v) === 2);
+    b[from] = v;
+  };
+  G.legal = function () {
+    var b = this.b, side = this.side, out = [], s, d, t, v;
+    for (s = 0; s < 120; s++) if (!(s & 0x88) && b[s] * side > 0) this.captures(s, out);
+    if (out.length) { // bir xil natija beradigan yo'llar bitta yurish
+      var seen = {}; return out.filter(function (m) { var k = m.f + ':' + m.t + ':' + m.p + ':' + Game.capKey(m.c); if (seen[k]) return false; seen[k] = 1; return true; });
+    }
+    for (s = 0; s < 120; s++) {
+      if (s & 0x88) continue; v = b[s]; if (v * side <= 0) continue;
+      for (d = 0; d < 4; d++) {
+        if (Math.abs(v) === 1 && (side > 0) !== (DIRS[d] < 0)) continue;
+        for (t = s + DIRS[d]; !(t & 0x88) && !b[t]; t += DIRS[d]) {
+          out.push({ f: s, t: t, path: [t], c: [], p: (Math.abs(v) === 1 && (t >> 4) === lastRow(side)) ? 1 : 0 });
+          if (Math.abs(v) === 1) break;
+        }
+      }
+    }
+    return out;
+  };
+  Game.capKey = function (c) { return (c || []).slice().sort(function (x, y) { return x - y; }).join(','); };
+  G.find = function (f, t, c) {
+    var l = this.legal(), k = Game.capKey(Array.isArray(c) ? c : []), i;
+    for (i = 0; i < l.length; i++) if (l[i].f === f && l[i].t === t && Game.capKey(l[i].c) === k) return l[i];
+    return null;
+  };
+  G.make = function (m) {
+    var b = this.b, v = b[m.f], u = { m: m, v: v, half: this.half, taken: [] }, i;
+    for (i = 0; i < m.c.length; i++) { u.taken.push(b[m.c[i]]); b[m.c[i]] = 0; }
+    b[m.f] = 0; b[m.t] = m.p ? 2 * this.side : v;
+    this.half = (!m.c.length && Math.abs(v) === 2) ? this.half + 1 : 0;
+    this.side = -this.side; this.stack.push(u);
+  };
+  G.unmake = function () {
+    var u = this.stack.pop(), m = u.m, b = this.b, i;
+    this.side = -this.side; this.half = u.half; b[m.t] = 0; b[m.f] = u.v;
+    for (i = 0; i < m.c.length; i++) b[m.c[i]] = u.taken[i];
+  };
+  G.san = function (m) { return m.c.length ? [m.f].concat(m.path).map(name).join(':') : name(m.f) + '-' + name(m.t); };
+  G.hasLegal = function () { return this.legal().length > 0; };
+  G.inCheck = function () { return false; };
+  G.insufficient = function () { return false; };
+
+  /* ---------- Bot ---------- */
+  G.evaluate = function () {
+    var b = this.b, s, v, a, r, f, sc = 0, x;
+    for (s = 0; s < 120; s++) {
+      if (s & 0x88) continue; v = b[s]; if (!v) continue;
+      r = s >> 4; f = s & 7;
+      if (v === 1 || v === -1) {
+        a = v > 0 ? 7 - r : r; // oldinga siljish
+        x = 100 + a * a + (a === 0 ? 8 : 0) + (f >= 2 && f <= 5 ? 4 : 0);
+      } else x = 320 + (r === 7 - f ? 30 : 0) + (f >= 1 && f <= 6 && r >= 1 && r <= 6 ? 6 : 0); // katta diagonal
+      sc += v > 0 ? x : -x;
+    }
+    // ustun tomon donalarni almashtirishga intiladi
+    var mat = 0, cnt = 0; for (s = 0; s < 120; s++) { if (s & 0x88) continue; v = b[s]; if (v) { cnt++; mat += v; } }
+    sc += mat * Math.max(0, 24 - cnt) * 2;
+    return sc * this.side;
+  };
+  /* Transpozitsiya jadvali uchun Zobrist kalitlari */
+  var Z = (function () { var x = 2463534242, r = function () { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return x | 0; }, t = [], i; for (i = 0; i < 128 * 5 * 2 + 2; i++) t.push(r()); return t; })();
+  G.hash = function () {
+    var b = this.b, s, v, h = this.side > 0 ? Z[1280] : 0, l = this.side > 0 ? Z[1281] : 0;
+    for (s = 0; s < 120; s++) { if (s & 0x88) continue; v = b[s]; if (v) { h ^= Z[s * 10 + v + 2]; l ^= Z[s * 10 + v + 7]; } }
+    return (h >>> 0) * 2097152 + (l >>> 11);
+  };
+  G.search = function (o) {
+    var self = this, t0 = Date.now(), limit = o.time || 800, maxD = o.depth || 5, stop = false, nodes = 0, keys = {};
+    (o.keys || []).forEach(function (k) { keys[k] = 1; });
+    var tt = new Map(), blunder = o.blunder || 0;
+    var root = this.legal(); if (!root.length) return { move: null, score: -MATE, depth: 0 };
+    if (root.length === 1) return { move: root[0], score: 0, depth: 0 };
+    if (blunder && Math.random() < blunder) return { move: root[Math.floor(Math.random() * root.length)], score: 0, depth: 0 };
+    var order = function (ms) { return ms.sort(function (a, b) { return (b.c.length * 10 + b.p) - (a.c.length * 10 + a.p); }); };
+    var ab = function (depth, alpha, beta, ply) {
+      if ((++nodes & 511) === 0 && Date.now() - t0 > limit) stop = true;
+      if (stop) return 0;
+      if (self.half >= 30) return 0;
+      var h = 0, e = null, a0 = alpha;
+      if (depth > 1) {
+        h = self.hash(); e = tt.get(h);
+        if (e && e.d >= depth) { if (e.fl === 0 || (e.fl === 1 && e.v >= beta) || (e.fl === 2 && e.v <= alpha)) return e.v; }
+      }
+      var ms = self.legal(); if (!ms.length) return -MATE + ply;
+      if (depth <= 0 && (!ms[0].c.length || ply > maxD + 10)) return self.evaluate(); // urishlar oxirigacha hisoblanadi
+      order(ms);
+      if (e) for (var j = 1; j < ms.length; j++) if (ms[j].f === e.f && ms[j].t === e.t) { ms.unshift(ms.splice(j, 1)[0]); break; }
+      var bm = null;
+      for (var i = 0; i < ms.length; i++) {
+        self.make(ms[i]); var v = -ab(depth - 1, -beta, -alpha, ply + 1); self.unmake();
+        if (stop) return 0;
+        if (v >= beta) { alpha = beta; bm = ms[i]; break; }
+        if (v > alpha) { alpha = v; bm = ms[i]; }
+      }
+      if (depth > 1 && Math.abs(alpha) < MATE - 1000) {
+        if (tt.size > 150000) tt.clear();
+        tt.set(h, { d: depth, v: alpha, fl: alpha >= beta ? 1 : alpha > a0 ? 0 : 2, f: bm ? bm.f : -1, t: bm ? bm.t : -1 });
+      }
+      return alpha;
+    };
+    order(root);
+    var best = root[0], bestScore = 0, depth = 0, d, i, noise = o.noise || 0;
+    for (d = 1; d <= maxD; d++) {
+      var scored = [], alpha = -INF;
+      for (i = 0; i < root.length; i++) {
+        this.make(root[i]);
+        var v = keys[this.key()] ? 0 : -ab(d - 1, -INF, noise ? INF : -alpha, 1);
+        this.unmake();
+        if (stop) break;
+        scored.push({ m: root[i], v: v }); if (v > alpha) alpha = v;
+      }
+      if (stop && d > 1) break;
+      if (scored.length) {
+        scored.forEach(function (x) { x.r = x.v + (noise ? Math.random() * noise : 0); });
+        scored.sort(function (a, b) { return b.r - a.r; });
+        best = scored[0].m; bestScore = scored[0].v; depth = d;
+        root = scored.map(function (x) { return x.m; });
+      }
+      if (stop || Math.abs(bestScore) > MATE - 100) break;
+    }
+    return { move: best, score: bestScore, depth: depth };
+  };
+  return { Game: Game, name: name, STALL_LOSES: true, HALF_LIMIT: 30 };
+})();
+
+/* ===================== SHASHKA LOBBISI ===================== */
+var ShashkaLobby = (function (E) {
+  var IDLE = { lobby: 30 * 60000, over: 20 * 60000, play: 8 * 3600000 };
+  var clean = function (s, n, d) { s = String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n); return s || d; };
+  var all = function () { return { out: [['*', null]], save: true }; };
+  var none = function () { return { out: [], save: false }; };
+  var err = function (pid, code, msg) { return { out: [[pid, { t: 'err', code: code, msg: msg }]], save: false }; };
+  var seat = function (s, pid) { return s.host && s.host.pid === pid ? 'host' : s.guest && s.guest.pid === pid ? 'guest' : null; };
+  function create(code, now) {
+    return { game: 'shashka', code: code, touched: now, phase: 'lobby', cfg: { color: 'w' }, host: null, guest: null, fen: E.Game.START, moves: [], keys: [], result: null, drawOffer: null, rematch: { host: false, guest: false }, round: 0 };
+  }
+  function snapshot(s, pid, now, online) {
+    var role = seat(s, pid), pl = function (p) { return p ? { name: p.name, avatar: p.avatar, ready: !!p.ready, online: !!(online && online[p.pid]), color: p.color || null } : null; };
+    return { t: 'state', game: 'shashka', code: s.code, you: role, phase: s.phase, cfg: s.cfg, players: { host: pl(s.host), guest: pl(s.guest) }, myColor: role ? s[role].color || null : null,
+      moves: s.moves, result: s.result, drawOffer: s.drawOffer, rematch: [s.rematch.host, s.rematch.guest], round: s.round };
+  }
+  function start(s) {
+    var hc = s.cfg.color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : s.cfg.color;
+    s.host.color = hc; s.guest.color = hc === 'w' ? 'b' : 'w'; s.host.ready = s.guest.ready = false;
+    s.phase = 'play'; s.fen = E.Game.START; s.moves = []; s.keys = [E.Game.fromFEN(s.fen).key()]; s.result = null; s.drawOffer = null; s.rematch = { host: false, guest: false }; s.round++;
+  }
+  function finish(s, winner, reason) { s.phase = 'over'; s.result = { winner: winner, reason: reason }; s.drawOffer = null; }
+  function move(s, role, m) {
+    var p = s[role];
+    if (s.phase !== 'play') return err(p.pid, 'phase', 'O\u02bbyin hozir faol emas');
+    var g = E.Game.fromFEN(s.fen);
+    if ((g.side > 0 ? 'w' : 'b') !== p.color) return err(p.pid, 'turn', 'Navbat sizniki emas');
+    var found = Array.isArray(m.c) && m.c.length <= 12 ? g.find(m.f | 0, m.to | 0, m.c) : null;
+    if (!found) return err(p.pid, 'illegal', 'Bunday yurish mumkin emas');
+    g.make(found);
+    var k = g.key(); s.keys.push(k); s.fen = g.toFEN(); s.moves.push({ f: found.f, t: found.t, c: found.c }); s.drawOffer = null;
+    if (!g.hasLegal()) finish(s, p.color, 'tiqildi');
+    else if (s.keys.filter(function (x) { return x === k; }).length >= 3) finish(s, 'd', 'takror');
+    else if (g.half >= E.HALF_LIMIT) finish(s, 'd', 'damka15');
+    return all();
+  }
+  function handle(s, pid, m, now) {
+    var role = seat(s, pid);
+    if (!m || typeof m !== 'object') return none();
+    if (m.t === 'ping') return { out: [[pid, { t: 'pong' }]], save: false };
+    if (m.t === 'hello') {
+      pid = clean(m.pid, 40, '');
+      if (pid.length < 6) return err(pid, 'pid', 'Noto\u02bbg\u02bbri o\u02bbyinchi');
+      var who = { pid: pid, name: clean(m.name, 18, 'O\u02bbyinchi'), avatar: clean(m.avatar, 8, '\ud83d\ude42'), ready: false };
+      role = seat(s, pid); s.touched = now;
+      if (role) { s[role].name = who.name; s[role].avatar = who.avatar; return all(); }
+      if (s.phase === 'closed') return err(pid, 'none', 'Bu xona yopilgan');
+      if (!s.host) { s.host = who; return all(); }
+      if (s.guest || s.phase !== 'lobby') return err(pid, 'full', 'Xona to\u02bblgan');
+      s.guest = who; return all();
+    }
+    if (!role) return err(pid, 'seat', 'Siz bu xonada emassiz');
+    s.touched = now;
+    var other = role === 'host' ? 'guest' : 'host', enemy = s[role].color === 'w' ? 'b' : 'w';
+    switch (m.t) {
+      case 'cfg':
+        if (role !== 'host' || s.phase !== 'lobby' || ['w', 'b', 'r'].indexOf(m.color) < 0) return none();
+        s.cfg.color = m.color; s.host.ready = false; if (s.guest) s.guest.ready = false; return all();
+      case 'ready':
+        if (s.phase !== 'lobby') return none();
+        s[role].ready = !!m.v; if (s.host && s.guest && s.host.ready && s.guest.ready) start(s); return all();
+      case 'move': return move(s, role, m);
+      case 'resign': if (s.phase !== 'play') return none(); finish(s, enemy, 'taslim'); return all();
+      case 'draw': if (s.phase !== 'play') return none(); s.drawOffer = s[role].color; return all();
+      case 'draw_yes': if (s.phase !== 'play' || !s.drawOffer || s.drawOffer === s[role].color) return none(); finish(s, 'd', 'kelishuv'); return all();
+      case 'draw_no': if (!s.drawOffer || s.drawOffer === s[role].color) return none(); s.drawOffer = null; return all();
+      case 'rematch':
+        if (s.phase !== 'over' || !s.guest) return none();
+        s.rematch[role] = true;
+        if (s.rematch.host && s.rematch.guest) { s.cfg.color = s.host.color === 'w' ? 'b' : 'w'; start(s); }
+        return all();
+      case 'leave':
+        if (s.phase === 'play') { finish(s, enemy, 'taslim'); return all(); }
+        if (s.phase === 'lobby' && role === 'guest') { s.guest = null; s.host.ready = false; return all(); }
+        if (s.phase === 'lobby') { s.phase = 'closed'; return all(); }
+        if (s.phase === 'over') {
+          s.host = s[other]; s.guest = null; s.phase = s.host ? 'lobby' : 'closed'; if (s.host) s.host.ready = false;
+          s.result = null; s.moves = []; s.rematch = { host: false, guest: false }; return all();
+        }
+    }
+    return none();
+  }
+  function nextAlarm(s) { return s.phase === 'closed' ? null : s.touched + IDLE[s.phase]; }
+  function alarm(s, now) { if (s.phase !== 'closed' && now >= s.touched + IDLE[s.phase]) { s.phase = 'closed'; return all(); } return none(); }
+  return { create: create, snapshot: snapshot, handle: handle, nextAlarm: nextAlarm, alarm: alarm };
+})(Shashka);
+const logicOf = (s) => (s && s.game === 'shashka' ? ShashkaLobby : LobbyLogic);
+
 /* Bannerfall Telegram boti — Cloudflare Worker (webhook).
  *
  * Cloudflare'da kerakli o'zgaruvchilar (Settings > Variables and Secrets):
@@ -515,6 +789,7 @@ var LobbyLogic = (function (Chess) {
 // O'yin manzili (GAME_URL o'zgaruvchisi bo'lsa, o'sha ishlatiladi).
 const DEFAULT_GAME_URL = 'https://mirsmi609-del.github.io/bannerfall/';
 const DEFAULT_CHESS_URL = 'https://mirsmi609-del.github.io/bannerfall/shaxmat.html';
+const DEFAULT_SHASHKA_URL = 'https://mirsmi609-del.github.io/bannerfall/shashka.html';
 const DEFAULT_BLOCK_URL = 'https://mirsmi609-del.github.io/bannerfall/blockblast.html';
 
 // Yangi o'yin qo'shish uchun shu ro'yxatga yana bitta qator yozing.
@@ -536,6 +811,12 @@ const games = (env) => [
     name: '🧱 Block Blast',
     about: "Rangli bloklarni 8×8 taxtaga joylang!\n\n💥 To'la qator va ustunlar yo'qoladi\n🔥 Ketma-ket tozalash KOMBO beradi\n🏆 Rekordingizni yangilang",
     url: env.BLOCK_URL || DEFAULT_BLOCK_URL
+  },
+  {
+    id: 'shashka',
+    name: '⛀ Shashka',
+    about: "Rus shashkasi!\n\n🤖 Kompyuterga qarshi: cheksiz darajalar (Oson / Qiyin / Juda qiyin)\n👥 Ikki kishi bitta qurilmada\n🌐 Online: 5 xonali kod bilan\n🎨 5 ta mavzu, yutuqlar va kunlik sovg'a",
+    url: env.SHASHKA_URL || DEFAULT_SHASHKA_URL
   }
 ];
 
@@ -760,16 +1041,17 @@ const stub = (env, code) => env.LOBBY.get(env.LOBBY.idFromName('lobby-' + code))
 async function lobbyRoute(request, env, url) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   if (!env.LOBBY) return json({ ok: false, error: 'server' }, 500);
+  const game = url.searchParams.get('game') === 'shashka' ? 'shashka' : 'shaxmat';
   if (url.pathname === '/api/create' && request.method === 'POST') {
     for (let i = 0; i < 25; i++) {
       const code = String(10000 + Math.floor(Math.random() * 90000));
-      const r = await stub(env, code).fetch('https://lobby/init?code=' + code);
-      if (r.status === 200) return json({ ok: true, code });
+      const r = await stub(env, code).fetch('https://lobby/init?code=' + code + '&game=' + game);
+      if (r.status === 200) return json({ ok: true, code, game });
     }
     return json({ ok: false, error: 'busy' }, 503);
   }
   const m = url.pathname.match(/^\/api\/lobby\/(\d{5})$/);
-  if (m) { const r = await stub(env, m[1]).fetch('https://lobby/info?pid=' + encodeURIComponent((url.searchParams.get('pid') || '').slice(0, 40))); return json(await r.json(), 200); }
+  if (m) { const r = await stub(env, m[1]).fetch('https://lobby/info?game=' + game + '&pid=' + encodeURIComponent((url.searchParams.get('pid') || '').slice(0, 40))); return json(await r.json(), 200); }
   if (url.pathname === '/ws') {
     const code = url.searchParams.get('code');
     if (!codeOk(code) || request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 400 });
@@ -788,14 +1070,14 @@ export class Lobby extends DurableObject {
     const s = this.s;
     if (!s || s.phase === 'closed') { await this.ctx.storage.deleteAlarm(); if (s) await this.ctx.storage.put('s', s); return; }
     await this.ctx.storage.put('s', s);
-    const at = LobbyLogic.nextAlarm(s, Date.now()); if (at) await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 50));
+    const at = logicOf(s).nextAlarm(s, Date.now()); if (at) await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 50));
   }
   broadcast(pid, out) {
     const now = Date.now(), on = this.online();
     for (const ws of this.ctx.getWebSockets()) {
       const a = ws.deserializeAttachment(); if (!a) continue;
       for (const [to, msg] of out) {
-        if (to === '*') { try { ws.send(JSON.stringify(LobbyLogic.snapshot(this.s, a.pid, now, on))); } catch (e) {} }
+        if (to === '*') { try { ws.send(JSON.stringify(logicOf(this.s).snapshot(this.s, a.pid, now, on))); } catch (e) {} }
         else if (to === a.pid) { try { ws.send(JSON.stringify(msg)); } catch (e) {} }
       }
     }
@@ -805,10 +1087,10 @@ export class Lobby extends DurableObject {
     if (url.pathname.startsWith('/admin/')) return Response.json(await adminRoute(this.ctx.storage, url.pathname.slice(7), await request.json()));
     if (url.pathname === '/init') {
       if (this.s && this.s.phase !== 'closed') return new Response('taken', { status: 409 });
-      this.s = LobbyLogic.create(url.searchParams.get('code'), Date.now()); await this.persist(); return new Response('ok');
+      this.s = (url.searchParams.get('game') === 'shashka' ? ShashkaLobby : LobbyLogic).create(url.searchParams.get('code'), Date.now()); await this.persist(); return new Response('ok');
     }
     if (url.pathname === '/info') {
-      const s = this.s; if (!s || s.phase === 'closed') return Response.json({ ok: false, error: 'none' });
+      const s = this.s; if (!s || s.phase === 'closed' || (s.game || 'shaxmat') !== url.searchParams.get('game')) return Response.json({ ok: false, error: 'none' });
       const pid = url.searchParams.get('pid') || '-'; const member = !!((s.host && s.host.pid === pid) || (s.guest && s.guest.pid === pid));
       return Response.json({ ok: true, full: !!(s.host && s.guest), member, phase: s.phase });
     }
@@ -826,14 +1108,14 @@ export class Lobby extends DurableObject {
     let a = ws.deserializeAttachment() || {};
     if (!a.pid) {
       if (m.t !== 'hello') return;
-      const r = LobbyLogic.handle(this.s, String(m.pid || ''), m, Date.now());
+      const r = logicOf(this.s).handle(this.s, String(m.pid || ''), m, Date.now());
       if (r.out.some(([to, x]) => to !== '*' && x.t === 'err')) { for (const [, x] of r.out) ws.send(JSON.stringify(x)); return; }
       a = { pid: String(m.pid).slice(0, 40) }; ws.serializeAttachment(a);
       // eski ulanishni yopish (qayta ulanish)
       for (const o of this.ctx.getWebSockets()) { if (o !== ws) { const oa = o.deserializeAttachment(); if (oa && oa.pid === a.pid) { try { o.serializeAttachment({ pid: null }); o.close(1000, 'replaced'); } catch (e) {} } } }
       await this.persist(); this.broadcast(a.pid, r.out); return;
     }
-    const r = LobbyLogic.handle(this.s, a.pid, m, Date.now());
+    const r = logicOf(this.s).handle(this.s, a.pid, m, Date.now());
     if (r.save) await this.persist();
     this.broadcast(a.pid, r.out);
   }
@@ -841,7 +1123,7 @@ export class Lobby extends DurableObject {
   async webSocketError(ws) { await this.webSocketClose(ws); }
   async alarm() {
     if (!this.s) return sendBatch(this.ctx.storage, normalizeEnv(this.env));
-    const r = LobbyLogic.alarm(this.s, Date.now());
+    const r = logicOf(this.s).alarm(this.s, Date.now());
     if (r.save) { this.broadcast(null, r.out); }
     if (this.s.phase === 'closed') { for (const ws of this.ctx.getWebSockets()) { try { ws.close(1000, 'closed'); } catch (e) {} } await this.ctx.storage.deleteAll(); this.s = null; return; }
     await this.persist();

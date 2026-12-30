@@ -791,6 +791,7 @@ const DEFAULT_GAME_URL = 'https://mirsmi609-del.github.io/bannerfall/';
 const DEFAULT_CHESS_URL = 'https://mirsmi609-del.github.io/bannerfall/shaxmat.html';
 const DEFAULT_SHASHKA_URL = 'https://mirsmi609-del.github.io/bannerfall/shashka.html';
 const DEFAULT_BLOCK_URL = 'https://mirsmi609-del.github.io/bannerfall/blockblast.html';
+const DEFAULT_JANG_URL = 'https://mirsmi609-del.github.io/bannerfall/jang.html';
 
 // Yangi o'yin qo'shish uchun shu ro'yxatga yana bitta qator yozing.
 const games = (env) => [
@@ -817,6 +818,12 @@ const games = (env) => [
     name: '⛀ Shashka',
     about: "Rus shashkasi!\n\n🤖 Kompyuterga qarshi: cheksiz darajalar (Oson / Qiyin / Juda qiyin)\n👥 Ikki kishi bitta qurilmada\n🌐 Online: 5 xonali kod bilan\n🎨 5 ta mavzu, yutuqlar va kunlik sovg'a",
     url: env.SHASHKA_URL || DEFAULT_SHASHKA_URL
+  },
+  {
+    id: 'jang',
+    name: '⚔️ War Battlefield',
+    about: "3D jang: qo'shinni o'zingiz tering va boshqaring!\n\n⚔️ Piyoda, 🛡 og'ir piyoda, 🔱 nayzachi, 🏹 kamonchi, 🐎 otliq\n🧝 4 ta irq, 🗺 4 ta maydon\n🤖 Botga qarshi\n🔋 Tejamkor grafika rejimi",
+    url: env.JANG_URL || DEFAULT_JANG_URL
   }
 ];
 
